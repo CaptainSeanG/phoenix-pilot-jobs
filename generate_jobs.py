@@ -1,10 +1,9 @@
 import os
 import re
 import html
-import requests
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode, unquote
 
 # ==============================
 # API Keys from GitHub Secrets
@@ -28,7 +27,7 @@ PILOT_PROFILE = {
 # ==============================
 AIRCRAFT_KEYWORDS = {
     "Caravan": [
-        "caravan", "c208", "c-208", "cessna 208", "grand caravan"
+        "caravan", "c208", "c208b", "c208ex", "c-208", "c-208b", "cessna 208", "grand caravan"
     ],
     "PC-12": [
         "pc-12", "pc12", "pilatus"
@@ -189,6 +188,8 @@ MAX_RESULTS_PER_QUERY = 10
 # Google Search
 # ==============================
 def search_google(query):
+    import requests
+
     url = "https://www.googleapis.com/customsearch/v1"
     params = {
         "key": GOOGLE_KEY,
@@ -207,27 +208,91 @@ def search_google(query):
 # ==============================
 def normalize_url(url):
     parsed = urlparse(url)
-    path = parsed.path.rstrip("/")
-    return urlunparse((
-        parsed.scheme,
-        parsed.netloc.lower().replace("www.", ""),
-        path,
-        "",
-        "",
-        ""
-    ))
+    # Indeed and other ATS links may identify the posting in the query.
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(parsed.query)
+                             if not k.lower().startswith("utm_")
+                             and k.lower() not in {"trk", "ref", "source", "fbclid", "gclid"}))
+    return urlunparse((parsed.scheme, parsed.netloc.lower().removeprefix("www."),
+                       parsed.path.rstrip("/"), "", query, ""))
 
 
 def source_name(url):
-    return urlparse(url).netloc.lower().replace("www.", "")
-
-
-def text_blob(result):
-    return f"{result.get('title', '')} {result.get('snippet', '')} {result.get('url', '')}".lower()
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
 
 
 def has_any(blob, terms):
-    return any(term in blob for term in terms)
+    # Whole words/phrases: "fo" must not match "for", "az" must not
+    # match unrelated words, and aircraft codes must be complete tokens.
+    return any(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", blob)
+               for term in terms)
+
+
+def title_blob(result):
+    title = result.get("title", "").lower()
+    return re.sub(r"\b(?:pcc pilot job|pilot career center|indeed(?:\.com)?|linkedin|glassdoor)\b", " ", title)
+
+
+def listing_path(result):
+    return unquote(urlparse(result.get("url", "")).path).lower()
+
+
+def posting_url(result):
+    parsed = urlparse(result.get("url", ""))
+    host = source_name(result.get("url", ""))
+    path = listing_path(result)
+    if parsed.scheme not in {"http", "https"} or not host or parsed.username or parsed.password:
+        return False
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        return bool(re.fullmatch(r"/jobs/view/[^/]+/?", path))
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        return path.rstrip("/") in {"/viewjob", "/rc/clk"} and bool(dict(parse_qsl(parsed.query)).get("jk"))
+    if host == "pilotcareercenter.com":
+        return bool(re.match(r"^/pilot-job-posting-pilot-opening-pilot-job/\d+/", path))
+    if host == "glassdoor.com" or host.endswith(".glassdoor.com"):
+        return path.startswith("/job-listing/") and bool(dict(parse_qsl(parsed.query)).get("jl"))
+    if host == "jobs.lever.co":
+        return bool(re.fullmatch(r"/[^/]+/[0-9a-f-]{36}/?", path))
+    if host == "apply.workable.com":
+        return bool(re.fullmatch(r"/[^/]+/j/[a-z0-9]+/?", path))
+    # Other employers and applicant tracking systems: require a distinct
+    # requisition/detail path, not a generic careers or search-results page.
+    if re.search(r"/(?:search|results|category|categories|posts|profile|profiles|news|blog|salary|companies)(?:/|$)", path):
+        return False
+    return bool(re.search(r"/(?:jobs?|careers?|positions?|requisitions?|jobdetail|job-details|job-listing|viewjob|apply)/[^/]+(?:/[^/]+)*/?$", path)
+                and not re.search(r"/(?:all|search|browse|openings|jobs|careers|opportunities)/?$", path))
+
+
+def role_matches(result):
+    title = title_blob(result)
+    roles = []
+    if re.search(r"\b(?:sic|second[ -]in[ -]command|first[ -]officer|fo|f/o|right[ -]seat|co[ -]?pilot)\b", title):
+        roles.append("SIC")
+    if re.search(r"\b(?:pic|captain|pilot[ -]in[ -]command|commandant)\b", title):
+        roles.append("PIC")
+    return roles
+
+
+def posting_location(result):
+    # Location evidence must be attached to the posting, not nav/sidebar text.
+    title = title_blob(result)
+    path = listing_path(result).replace("-", " ").replace("_", " ")
+    return title + " " + path
+
+
+def clean_snippet(result):
+    snippet = result.get("snippet", "").lower()
+    # Search snippets frequently append related jobs or site navigation.
+    # Do not score those fragments as the advertised role/location/aircraft.
+    cut = re.search(r"\b(?:similar jobs|related jobs|recommended jobs|see more jobs|people also viewed|more jobs|more below|sic jobs|pic jobs|new-pilots)\b", snippet)
+    if cut:
+        snippet = snippet[:cut.start()]
+    if len(re.findall(r"\b(?:phoenix|pittsburgh|portland|san diego|seattle|st\. louis|tampa|wash dc)\b", snippet)) >= 3:
+        return ""
+    return snippet
+
+
+def text_blob(result):
+    return title_blob(result) + " " + clean_snippet(result)
 
 
 def badge_class(tag):
@@ -242,19 +307,33 @@ def parse_hour_number(raw):
 # Matching helpers
 # ==============================
 def aircraft_matches(result):
-    blob = text_blob(result)
-    found = []
-    for label, terms in AIRCRAFT_KEYWORDS.items():
-        if has_any(blob, terms):
-            found.append(label)
-    return found
+    # Require the aircraft in the advertised position title or posting slug.
+    # A snippet mentioning the operator's other fleet or recommended jobs is
+    # not evidence that this actual opening is for that aircraft.
+    blob = title_blob(result) + " " + listing_path(result).replace("-", " ").replace("_", " ")
+    blob = re.sub(r"\bpc\s+12\b", "pc-12", blob)
+    blob = re.sub(r"\bc\s+208(b|ex)?\b", r"c208\1", blob)
+    return [label for label, terms in AIRCRAFT_KEYWORDS.items()
+            if has_any(blob, terms)]
 
 
 def mission_matches(result):
     blob = text_blob(result)
     found = []
     for label, terms in MISSION_KEYWORDS.items():
-        if has_any(blob, terms):
+        if label in {"SIC", "PIC"}:
+            if label in role_matches(result):
+                found.append(label)
+        elif label == "Arizona":
+            location = posting_location(result)
+            # Mesa/Glendale/Tempe etc. should not imply Arizona if the
+            # advertised role is explicitly in some other state.
+            if has_any(location, ["arizona", "az", "phoenix", "phx", "scottsdale", "deer valley", "tucson", "prescott", "flagstaff"]):
+                found.append(label)
+        elif label == "Commutable":
+            if has_any(posting_location(result), terms):
+                found.append(label)
+        elif has_any(blob, terms):
             found.append(label)
     return found
 
@@ -358,20 +437,16 @@ def is_generic_or_multi_aircraft(result):
 
 
 def is_probably_job(result):
-    blob = text_blob(result)
-
-    if has_any(blob, HARD_REJECT_TERMS):
+    if not posting_url(result):
         return False
-
-    has_aircraft = len(aircraft_matches(result)) > 0
-    has_job_intent = has_any(blob, [
-        "pilot", "captain", "sic", "pic", "first officer",
-        "second in command", "cargo", "freight", "charter",
-        "part 135", "apply", "hiring", "job", "position",
-        "opening", "career"
-    ])
-
-    return has_aircraft and has_job_intent
+    title = title_blob(result)
+    if has_any(title, HARD_REJECT_TERMS + GENERIC_TERMS):
+        return False
+    if re.search(r"\b(?:salary|resume|news|career profile|job search|job alert|training course|job board|jobs available|recruiter|mechanic|maintenance technician|pilot program manager)\b", title):
+        return False
+    role = bool(role_matches(result)) or bool(re.search(
+        r"\b(?:pilot|flying instructor|flight instructor|instructor pilot)\b", title))
+    return role and bool(aircraft_matches(result))
 
 
 # ==============================
@@ -399,7 +474,15 @@ def evaluate_result(result):
 
     # General good terms
     for term in GOOD_TERMS:
-        if term in blob:
+        if term in {"sic", "first officer", "second in command", "co-pilot", "copilot"}:
+            matched = "SIC" in missions
+        elif term in {"pic", "captain"}:
+            matched = "PIC" in missions
+        elif term in {"phoenix", "arizona", "scottsdale", "mesa"}:
+            matched = "Arizona" in missions and has_any(posting_location(result), [term])
+        else:
+            matched = has_any(blob, [term])
+        if matched:
             score += 8
 
     # Mission scoring
@@ -420,15 +503,15 @@ def evaluate_result(result):
         reasons.append(mission)
 
     # Direct job intent
-    if "pilot" in blob:
+    if has_any(title_blob(result), ["pilot"]) or role_matches(result):
         score += 35
         reasons.append("Pilot role")
 
-    if "captain" in blob:
+    if "PIC" in missions:
         score += 25
         reasons.append("Captain/PIC wording")
 
-    if has_any(blob, ["sic", "first officer", "second in command", "right seat", "co-pilot", "copilot"]):
+    if "SIC" in missions:
         score += 70
         reasons.append("SIC/right-seat path")
 
@@ -437,10 +520,7 @@ def evaluate_result(result):
         reasons.append("Looks apply-able")
 
     # Phoenix / Arizona sweet spot
-    if has_any(blob, [
-        "phoenix", "phx", "deer valley", "dvt", "scottsdale",
-        "mesa", "glendale", "tucson", "arizona", "az"
-    ]):
+    if "Arizona" in missions:
         score += 80
         reasons.append("Phoenix/Arizona signal")
 
@@ -454,7 +534,7 @@ def evaluate_result(result):
             score += 50
             reasons.append("Part 135 path")
 
-        if has_any(blob, ["sic", "first officer", "second in command", "right seat"]):
+        if "SIC" in missions:
             score += 65
             reasons.append("Good entry turbine angle")
 
@@ -537,7 +617,7 @@ def evaluate_result(result):
 
     # Penalty terms
     for bad in BAD_PENALTY_TERMS:
-        if bad in blob:
+        if has_any(blob, [bad]):
             score -= 55
             warnings.append("Possible non-job/noisy result")
             break
@@ -590,8 +670,9 @@ def loose_duplicate_key(result):
 # ==============================
 # HTML generation
 # ==============================
-def build_html(results):
-    updated_on = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+def build_html(results, updated_on=None, cached=False):
+    updated_on = updated_on or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    snapshot_note = " (cached results, filters corrected; no new search)" if cached else ""
 
     filter_tags = [
         "Caravan", "PC-12", "King Air", "Navajo",
@@ -994,7 +1075,7 @@ def build_html(results):
       </div>
 
       <div class="summary">
-        Updated: {updated_on} · <span id="visibleCount">{len(results)}</span> showing of {len(results)} ranked results
+        Search updated: {updated_on}{snapshot_note} · <span id="visibleCount">{len(results)}</span> showing of {len(results)} ranked results
       </div>
 
       <div class="profile-note">
@@ -1079,45 +1160,15 @@ def build_html(results):
 # ==============================
 # Main build
 # ==============================
-if __name__ == "__main__":
-    if not GOOGLE_KEY or not GOOGLE_CX:
-        raise RuntimeError("Missing GOOGLE_API_KEY or GOOGLE_CX_ID environment variable.")
-
+def rank_results(results):
     all_results = []
-
-    for query in SEARCH_QUERIES:
-        try:
-            data = search_google(query)
-
-            for item in data.get("items", []):
-                result = {
-                    "title": item.get("title", "").strip(),
-                    "url": item.get("link", "").strip(),
-                    "snippet": item.get("snippet", "").strip(),
-                    "query": query,
-                }
-
-                if not result["title"] or not result["url"]:
-                    continue
-
-                result["normalized_url"] = normalize_url(result["url"])
-
-                if not is_probably_job(result):
-                    continue
-
-                evaluation = evaluate_result(result)
-
-                result["score"] = evaluation["score"]
-                result["tags"] = evaluation["tags"]
-                result["reasons"] = evaluation["reasons"]
-                result["warnings"] = evaluation["warnings"]
-                result["generic"] = evaluation["generic"]
-
-                all_results.append(result)
-
-        except Exception as e:
-            print(f"Google error for query [{query}]: {e}")
-
+    for source in results:
+        r = dict(source)
+        if not is_probably_job(r):
+            continue
+        r["normalized_url"] = normalize_url(r["url"])
+        r.update(evaluate_result(r))
+        all_results.append(r)
     # Stronger dedupe:
     # 1. Exact normalized URL
     # 2. Same source + similar title
@@ -1155,6 +1206,37 @@ if __name__ == "__main__":
             -r["score"]
         )
     )
+
+    return filtered
+
+
+if __name__ == "__main__":
+    if not GOOGLE_KEY or not GOOGLE_CX:
+        raise RuntimeError("Missing GOOGLE_API_KEY or GOOGLE_CX_ID environment variable.")
+
+    all_results = []
+
+    for query in SEARCH_QUERIES:
+        try:
+            data = search_google(query)
+
+            for item in data.get("items", []):
+                result = {
+                    "title": item.get("title", "").strip(),
+                    "url": item.get("link", "").strip(),
+                    "snippet": item.get("snippet", "").strip(),
+                    "query": query,
+                }
+
+                if not result["title"] or not result["url"]:
+                    continue
+
+                all_results.append(result)
+
+        except Exception as e:
+            print(f"Google error for query [{query}]: {e}")
+
+    filtered = rank_results(all_results)
 
     Path("index.html").write_text(build_html(filtered), encoding="utf-8")
 
